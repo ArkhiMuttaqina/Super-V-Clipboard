@@ -62,6 +62,17 @@ pub struct Database {
     conn: Connection,
 }
 
+fn read_usize(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<usize> {
+    let value: i64 = row.get(index)?;
+    usize::try_from(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Integer,
+            Box::new(error),
+        )
+    })
+}
+
 impl Database {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -132,12 +143,13 @@ impl Database {
 
         let category = ContentCategory::classify(mime, text);
         let is_sensitive = SecretFilter::is_sensitive(mime, text);
+        let byte_size = i64::try_from(data.len())?;
 
         self.conn.execute(
             "INSERT INTO entries (hash, mime, text, category, is_sensitive, byte_size, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(hash) DO UPDATE SET created_at = excluded.created_at, category = excluded.category, is_sensitive = excluded.is_sensitive",
-            params![hash, mime, text, category.as_str(), is_sensitive, data.len(), now],
+            params![hash, mime, text, category.as_str(), is_sensitive, byte_size, now],
         )?;
 
         let id = self.id_for_hash(&hash)?;
@@ -171,12 +183,13 @@ impl Database {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
         let category = ContentCategory::classify(mime, None);
+        let byte_size = i64::try_from(data.len())?;
 
         self.conn.execute(
             "INSERT INTO entries (hash, mime, text, category, blob_path, is_sensitive, byte_size, created_at)
              VALUES (?1, ?2, NULL, ?3, ?4, 0, ?5, ?6)
              ON CONFLICT(hash) DO UPDATE SET created_at = excluded.created_at, blob_path = excluded.blob_path",
-            params![hash, mime, category.as_str(), path.to_string_lossy().to_string(), data.len(), now],
+            params![hash, mime, category.as_str(), path.to_string_lossy().to_string(), byte_size, now],
         )?;
 
         let id = self.id_for_hash(&hash)?;
@@ -274,12 +287,13 @@ impl Database {
         let current_count: usize = self.conn.query_row(
             "SELECT COUNT(*) FROM entries WHERE is_pinned = 0",
             [],
-            |r| r.get(0),
+            |r| read_usize(r, 0),
         )?;
 
         let mut evicted = 0;
         if current_count > max_unpinned_count {
             let excess = current_count - max_unpinned_count;
+            let excess = i64::try_from(excess)?;
             let ids_to_delete: Vec<(i64, Option<String>)> = {
                 let mut stmt = self.conn.prepare(
                     "SELECT id, blob_path FROM entries WHERE is_pinned = 0 ORDER BY created_at ASC LIMIT ?1",
@@ -300,7 +314,7 @@ impl Database {
         let mut total_bytes: usize = self.conn.query_row(
             "SELECT COALESCE(SUM(byte_size), 0) FROM entries WHERE is_pinned = 0",
             [],
-            |r| r.get(0),
+            |r| read_usize(r, 0),
         )?;
 
         while total_bytes > max_total_bytes {
@@ -308,7 +322,7 @@ impl Database {
                 let mut stmt = self.conn.prepare(
                     "SELECT id, byte_size, blob_path FROM entries WHERE is_pinned = 0 ORDER BY created_at ASC LIMIT 1",
                 )?;
-                stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()
+                stmt.query_row([], |r| Ok((r.get(0)?, read_usize(r, 1)?, r.get(2)?))).ok()
             };
 
             match oldest {
@@ -362,7 +376,7 @@ impl Database {
         };
 
         let mut stmt = self.conn.prepare(query)?;
-        let rows = stmt.query_map([limit as i64, offset as i64], |row| {
+        let rows = stmt.query_map([i64::try_from(limit)?, i64::try_from(offset)?], |row| {
             let cat_str: String = row.get(4)?;
             let category = match cat_str.as_str() {
                 "url" => ContentCategory::Url,
@@ -382,7 +396,7 @@ impl Database {
                 blob_path: row.get(5)?,
                 is_pinned: row.get(6)?,
                 is_sensitive: row.get(7)?,
-                byte_size: row.get(8)?,
+                byte_size: read_usize(row, 8)?,
                 created_at: row.get(9)?,
             })
         })?;
@@ -402,7 +416,7 @@ impl Database {
              ORDER BY is_pinned DESC, created_at DESC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![category.as_str(), limit], |row| {
+        let rows = stmt.query_map(params![category.as_str(), i64::try_from(limit)?], |row| {
             Ok(ClipboardItem {
                 id: Some(row.get(0)?),
                 hash: row.get(1)?,
@@ -412,7 +426,7 @@ impl Database {
                 blob_path: row.get(5)?,
                 is_pinned: row.get(6)?,
                 is_sensitive: row.get(7)?,
-                byte_size: row.get(8)?,
+                byte_size: read_usize(row, 8)?,
                 created_at: row.get(9)?,
             })
         })?;
@@ -441,7 +455,7 @@ impl Database {
              ORDER BY e.is_pinned DESC, e.created_at DESC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![query, limit], |row| {
+        let rows = stmt.query_map(params![query, i64::try_from(limit)?], |row| {
             let cat_str: String = row.get(4)?;
             let category = match cat_str.as_str() {
                 "url" => ContentCategory::Url,
@@ -461,7 +475,7 @@ impl Database {
                 blob_path: row.get(5)?,
                 is_pinned: row.get(6)?,
                 is_sensitive: row.get(7)?,
-                byte_size: row.get(8)?,
+                byte_size: read_usize(row, 8)?,
                 created_at: row.get(9)?,
             })
         })?;
