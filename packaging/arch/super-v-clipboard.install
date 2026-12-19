@@ -1,0 +1,8 @@
+post_install() {
+  echo '==> Enable for your user:  systemctl --user enable --now super-v-clipboard super-v-x11watch'
+  echo '==> Then log out and back in once (GNOME loads the bridge extension at login).'
+}
+post_upgrade() {
+  systemctl --global daemon-reload >/dev/null 2>&1 || true
+  echo '==> Restart the daemon to pick up the new version:  systemctl --user restart super-v-clipboard super-v-x11watch'
+}

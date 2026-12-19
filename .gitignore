@@ -1,5 +1,4 @@
 target/
-Cargo.lock
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
@@ -7,3 +6,6 @@ blobs/
 .omp/
 __pycache__/
 *.pyc
+stage/
+dist/
+out/

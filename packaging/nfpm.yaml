@@ -1,0 +1,42 @@
+# Builds the .deb and .rpm from the tree `make install-system` stages.
+# Env: VERSION is set by packaging/scripts/build-package.sh.
+name: super-v-clipboard
+arch: amd64
+platform: linux
+version: ${VERSION}
+section: utils
+priority: optional
+maintainer: Arkhi Muttaqina <arkhi07@hotmail.co.id>
+homepage: https://github.com/ArkhiMuttaqina/Super-V-Clipboard
+license: GPL-3.0-or-later
+description: |
+  Windows-style Super+V clipboard history for GNOME/Wayland.
+  Text, images and GIFs, emoji and symbol picker, pinning, search and
+  sensitive-content masking. GTK4 + libadwaita overlay with a background daemon.
+
+contents:
+  - src: ./stage/
+    dst: /
+    type: tree
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh
+
+overrides:
+  deb:
+    depends:
+      - libgtk-4-1
+      - libadwaita-1-0 (>= 1.5)
+      - libx11-6
+      - libxfixes3
+      - libxtst6
+      - libwayland-client0
+  rpm:
+    depends:
+      - gtk4
+      - libadwaita >= 1.5
+      - libX11
+      - libXfixes
+      - libXtst
+      - libwayland-client

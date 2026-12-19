@@ -1,0 +1,16 @@
+[Unit]
+Description=Super V Clipboard - X11 clipboard watcher
+Documentation=https://github.com/ArkhiMuttaqina/Super-V-Clipboard
+After=graphical-session.target super-v-clipboard.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# Reads the CLIPBOARD selection through XWayland, which needs no keyboard
+# focus: this is the capture path that makes every copy land in the history.
+ExecStart=/usr/bin/super-v-x11watch
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

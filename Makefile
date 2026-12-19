@@ -2,6 +2,7 @@ CC ?= gcc
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 EXT_UUID := super-v-bridge@arkhimuttaqina.my.id
+VERSION ?= $(shell sed -n '/^\[workspace.package\]/,/^$$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 
 all: build
 
@@ -51,7 +52,34 @@ uninstall:
 	rm -f $(HOME)/.local/share/applications/super-v-clipboard.desktop
 	update-desktop-database $(HOME)/.local/share/applications 2>/dev/null || true
 
+# --- distro packaging ------------------------------------------------------
+# `make install-system DESTDIR=$pkgdir` stages a system-wide layout from the
+# binaries `make build` left in target/out. The PKGBUILD, nfpm (deb/rpm) and the
+# generic tarball all use it, so every format ships the same files.
+SYSROOT ?= /usr
+
+install-system:
+	install -Dm755 target/out/super-v-daemon   $(DESTDIR)$(SYSROOT)/bin/super-v-daemon
+	install -Dm755 target/out/super-v-ui       $(DESTDIR)$(SYSROOT)/bin/super-v-ui
+	install -Dm755 target/out/super-v-toggle   $(DESTDIR)$(SYSROOT)/bin/super-v-toggle
+	install -Dm755 target/out/super-v-x11watch $(DESTDIR)$(SYSROOT)/bin/super-v-x11watch
+	install -Dm755 target/out/super-v-ingest   $(DESTDIR)$(SYSROOT)/bin/super-v-ingest
+	install -Dm644 packaging/systemd/super-v-clipboard.service $(DESTDIR)$(SYSROOT)/lib/systemd/user/super-v-clipboard.service
+	install -Dm644 packaging/systemd/super-v-x11watch.service  $(DESTDIR)$(SYSROOT)/lib/systemd/user/super-v-x11watch.service
+	install -Dm644 data/super-v-clipboard.desktop $(DESTDIR)$(SYSROOT)/share/applications/super-v-clipboard.desktop
+	install -Dm644 data/super-v-ui-autostart.desktop $(DESTDIR)/etc/xdg/autostart/super-v-ui.desktop
+	install -Dm644 data/gnome-extension/extension.js $(DESTDIR)$(SYSROOT)/share/gnome-shell/extensions/$(EXT_UUID)/extension.js
+	install -Dm644 data/gnome-extension/metadata.json $(DESTDIR)$(SYSROOT)/share/gnome-shell/extensions/$(EXT_UUID)/metadata.json
+	install -Dm644 LICENSE $(DESTDIR)$(SYSROOT)/share/licenses/super-v-clipboard/LICENSE
+
+# Release tarball for distros without a native package: extract over /.
+dist: build
+	rm -rf stage && $(MAKE) install-system DESTDIR=$(CURDIR)/stage
+	mkdir -p dist
+	tar -C stage -czf dist/super-v-clipboard-$(VERSION)-linux-x86_64.tar.gz .
+
 clean:
 	cargo clean
+	rm -rf stage dist
 
-.PHONY: all build install uninstall clean
+.PHONY: all build install install-system dist uninstall clean

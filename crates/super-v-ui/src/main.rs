@@ -1435,8 +1435,16 @@ fn ext_dir() -> std::path::PathBuf {
         .join("extensions").join(EXT_UUID)
 }
 
+/// Per-user copy first, then the system-wide dirs a distro package installs to
+/// (`/usr/share/gnome-shell/extensions/<uuid>`).
 fn extension_installed() -> bool {
-    ext_dir().join("extension.js").is_file() && ext_dir().join("metadata.json").is_file()
+    let mut dirs = vec![ext_dir()];
+    let sys = env::var("XDG_DATA_DIRS").unwrap_or_default();
+    let sys = if sys.is_empty() { "/usr/local/share:/usr/share".to_string() } else { sys };
+    for d in sys.split(':').filter(|d| !d.is_empty()) {
+        dirs.push(std::path::PathBuf::from(d).join("gnome-shell/extensions").join(EXT_UUID));
+    }
+    dirs.iter().any(|d| d.join("extension.js").is_file() && d.join("metadata.json").is_file())
 }
 
 /// Copy the embedded bridge into the GNOME extensions dir so the picker can
@@ -1474,15 +1482,24 @@ fn run_diagnostics_and_autofix() -> Result<()> {
         let _ = std::process::Command::new("super-v-daemon").spawn();
     }
 
-    let gs = std::process::Command::new("gsettings").args([
+    match ensure_shortcut() {
+        Some(true) => println!("      Shortcut Super+V: registered"),
+        Some(false) => println!("      Shortcut Super+V: applied"),
+        None => println!("      Shortcut Super+V: gsettings unavailable (not GNOME?)"),
+    }
+    Ok(())
+}
+
+/// Registers the Super+V custom keybinding when it is missing. Some(true) =
+/// already present, Some(false) = just added, None = no gsettings to ask.
+fn ensure_shortcut() -> Option<bool> {
+    let out = std::process::Command::new("gsettings").args([
         "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings",
-    ]).output();
-    if let Ok(out) = gs {
-        if String::from_utf8_lossy(&out.stdout).contains("super-v") {
-            println!("      Shortcut Super+V: registered");
-        } else {
-            println!("      Shortcut Super+V: registering...");
-            let script = r#"
+    ]).output().ok()?;
+    if String::from_utf8_lossy(&out.stdout).contains("super-v") {
+        return Some(true);
+    }
+    let script = r#"
 C=$(gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings)
 P="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/super-v/"
 if [ "$C" = "@as []" ] || [ "$C" = "[]" ]; then U="['$P']"; else U=$(echo "$C" | sed "s|]|, '$P']|"); fi
@@ -1491,11 +1508,21 @@ gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$P 
 gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$P command "super-v-toggle"
 gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$P binding "<Super>v"
 "#;
-            let _ = std::process::Command::new("bash").arg("-c").arg(script).output();
-            println!("      Shortcut Super+V: applied");
+    let _ = std::process::Command::new("bash").arg("-c").arg(script).output();
+    Some(false)
+}
+
+/// First-login setup for distro packages: a package cannot touch per-user
+/// dconf, so the resident overlay does it once at startup, off the GTK thread.
+/// Both steps are idempotent no-ops once done.
+fn ensure_user_setup() {
+    std::thread::spawn(|| {
+        ensure_shortcut();
+        if extension_installed() {
+            let _ = std::process::Command::new("gnome-extensions")
+                .args(["enable", EXT_UUID]).output();
         }
-    }
-    Ok(())
+    });
 }
 
 fn main() -> Result<()> {
@@ -1555,6 +1582,7 @@ fn main() -> Result<()> {
         super_v_ui_set_vanish_hook(on_vanish_changed);
         super_v_ui_set_clear_all_hook(on_clear_all_requested);
         if std::env::args().any(|a| a == "--hidden") {
+            ensure_user_setup();
             unsafe { super_v_ui_set_start_hidden(1) };
         }
         super_v_ui_set_clipboard_hook(on_clipboard_text);

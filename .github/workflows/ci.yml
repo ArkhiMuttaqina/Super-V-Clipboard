@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Build, test, smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: System packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev libx11-dev libxfixes-dev libxtst-dev libwayland-dev \
+            xvfb dbus-daemon dbus-x11 python3 imagemagick
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --workspace --locked
+
+      - name: Unit and integration tests
+        run: cargo test --release --workspace --locked
+
+      - name: Daemon + overlay smoke test (Xvfb)
+        run: tools/ci-smoke.sh target/release
+
+  scripts:
+    name: Packaging scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Syntax check
+        run: |
+          for f in packaging/scripts/*.sh tools/*.sh; do bash -n "$f" || exit 1; done
+          python3 -c "import yaml,sys; [yaml.safe_load(open(f)) for f in sys.argv[1:]]" \
+            packaging/nfpm.yaml .github/workflows/*.yml .github/dependabot.yml
+      - name: Next-version dry run
+        run: packaging/scripts/next-version.sh auto

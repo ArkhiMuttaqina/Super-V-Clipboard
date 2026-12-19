@@ -1,0 +1,34 @@
+# Maintainer: Arkhi Muttaqina <arkhi07@hotmail.co.id>
+# Stable release package. CI bumps pkgver/sha256sums on every release and
+# pushes it to the AUR (see .github/workflows/release.yml).
+pkgname=super-v-clipboard
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Windows-style Super+V clipboard history for GNOME/Wayland (GTK4 + libadwaita)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/ArkhiMuttaqina/Super-V-Clipboard'
+license=('GPL-3.0-or-later')
+depends=('gtk4' 'libadwaita' 'libx11' 'libxfixes' 'libxtst' 'wayland' 'glibc' 'gcc-libs')
+makedepends=('cargo' 'pkgconf')
+optdepends=('gnome-shell: paste/placement bridge extension (GNOME Wayland)')
+options=('!lto' '!debug')
+install=super-v-clipboard.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "Super-V-Clipboard-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "Super-V-Clipboard-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  make build
+}
+
+package() {
+  cd "Super-V-Clipboard-$pkgver"
+  make install-system DESTDIR="$pkgdir" SYSROOT=/usr
+}

@@ -7,6 +7,8 @@ fn main() {
 
     let mut build = cc::Build::new();
     build.file("c/overlay.c");
+    /* the About page shows the real release version, not a literal */
+    build.define("SUPER_V_VERSION", Some(format!("\"{}\"", std::env::var("CARGO_PKG_VERSION").unwrap_or_default()).as_str()));
 
     for p in adw.include_paths.iter().chain(gtk.include_paths.iter()) {
         build.include(p);

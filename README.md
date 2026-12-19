@@ -53,7 +53,7 @@ with it.
 | Secrets | private keys and tokens masked | — | — |
 | Extras | JSON export/import, debug log dialog, self-test | IPC socket | pin, multi-monitor |
 | Published numbers | insert 438 µs, 2,278 ops/s, search 1.1 ms, RSS ~62 MB | — | — |
-| Packaging | manual `make install` (**the gap**) | source build | apt repo, AUR, installers |
+| Packaging | deb, rpm, AUR, tarball, auto-released (`make install` for source) | source build | apt repo, AUR, installers |
 | Licence | GPL-3.0-or-later | MIT | MIT |
 
 Honest summary: the interaction model and the measured latency are ahead, the
@@ -122,13 +122,14 @@ it.
 - [ ] **Rename to Super V Clipboard Native** across the window title, About,
       desktop entry, service description and README (binary, socket and app-id
       stay compatible).
-- [ ] **Packaging** — `.deb` + apt repository, AUR `PKGBUILD`, then Flatpak. This
-      is the single biggest gap against the projects above.
+- [x] **Packaging** — `.deb` (Ubuntu/Debian), `.rpm` (Fedora), Arch package + AUR,
+      generic tarball, apt/rpm repositories; all released automatically, see
+      [docs/RELEASING.md](docs/RELEASING.md). Flatpak is still open.
 - [ ] **Import/migration** from other managers' history formats.
 - [ ] **Multi-monitor placement** — follow the pointer across outputs.
 - [ ] **Translations** for the UI (Indonesian first), keeping the data-only
       alias file for search.
-- [ ] **CI** — build, self-test and the benchmark on every push.
+- [x] **CI** — build, tests and a daemon + overlay smoke test on every push.
 
 ---
 
