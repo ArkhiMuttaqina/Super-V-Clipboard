@@ -226,6 +226,10 @@ impl IpcServer {
                 IpcResponse::Error(e) => log::warn!(
                     "{} failed after {:?}: {}",
                     request_label, request_started.elapsed(), e),
+                /* The overlay polls GetHistory once a second while visible; at info
+                 * level that is ~86k journal lines a day. */
+                _ if request_label.starts_with("GetHistory") =>
+                    log::debug!("{} ok in {:?}", request_label, request_started.elapsed()),
                 _ => log::info!("{} ok in {:?}", request_label, request_started.elapsed()),
             }
             let mut out = serde_json::to_string(&response)?;

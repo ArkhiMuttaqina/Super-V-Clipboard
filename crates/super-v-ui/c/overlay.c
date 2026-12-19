@@ -3823,7 +3823,7 @@ void super_v_ui_set_ai_models(const char *lines) {
         GtkWidget *check = gtk_check_button_new_with_label(model);
         gtk_check_button_set_active(GTK_CHECK_BUTTON(check), selected);
         g_signal_connect(check, "toggled", G_CALLBACK(on_ai_model_toggled), NULL);
-        g_object_set_data(G_OBJECT(check), "model", g_strdup(model));
+        g_object_set_data_full(G_OBJECT(check), "model", g_strdup(model), g_free);
         g_object_set_data(G_OBJECT(child), "check", check);
         g_object_set_data_full(G_OBJECT(child), "model", g_strdup(model), g_free);
         gtk_widget_add_css_class(check, "dim-label");
