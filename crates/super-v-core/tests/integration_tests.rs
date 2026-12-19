@@ -165,3 +165,49 @@ fn test_symbol_search_and_glyph_paging_offsets() {
     assert_eq!(tail.len(), 10);
     assert!(idx.search("emoji", "", "en,id", bases, 100).is_empty());
 }
+
+#[test]
+fn test_history_pages_are_disjoint_and_complete() {
+    use std::collections::HashSet;
+    let mut db = Database::open(":memory:").unwrap();
+    for i in 0..25 {
+        // same-second inserts: ordering must still be total across pages
+        db.insert_or_touch("text/plain", format!("row {i}").as_bytes(), Some(&format!("row {i}"))).unwrap();
+    }
+    let mut seen = HashSet::new();
+    let mut offset = 0;
+    loop {
+        let page = db.list_recent_page(10, offset).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for item in &page {
+            assert!(seen.insert(item.id.unwrap()), "row repeated across pages");
+        }
+        offset += page.len();
+    }
+    assert_eq!(seen.len(), 25);
+    assert_eq!(db.list_recent_page(10, 20).unwrap().len(), 5);
+    assert!(db.list_recent_page(10, 25).unwrap().is_empty());
+}
+
+#[test]
+fn test_upsert_returns_the_existing_row_id() {
+    let mut db = Database::open(":memory:").unwrap();
+    let first = db.insert_or_touch("text/plain", b"same", Some("same")).unwrap();
+    let other = db.insert_or_touch("text/plain", b"other", Some("other")).unwrap();
+    let again = db.insert_or_touch("text/plain", b"same", Some("same")).unwrap();
+    assert_ne!(first.id, other.id);
+    assert_eq!(first.id, again.id, "conflict branch must report the original row id");
+}
+
+#[test]
+fn test_fts_follows_text_and_survives_pin_toggles() {
+    let mut db = Database::open(":memory:").unwrap();
+    let item = db.insert_or_touch("text/plain", b"needle haystack", Some("needle haystack")).unwrap();
+    db.toggle_pin(item.id.unwrap()).unwrap();
+    db.move_to_top(item.id.unwrap()).unwrap();
+    assert_eq!(db.search("needle*", 10).unwrap().len(), 1);
+    db.delete_entry(item.id.unwrap()).unwrap();
+    assert!(db.search("needle*", 10).unwrap().is_empty());
+}

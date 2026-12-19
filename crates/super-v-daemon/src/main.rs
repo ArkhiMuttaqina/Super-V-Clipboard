@@ -13,15 +13,46 @@ fn home_dir() -> String {
 }
 
 /// Writes every log line to stderr (journald) and to the daemon log file.
+/// The file is size-capped: at `LOG_MAX_BYTES` it moves to `<name>.1` (one
+/// generation kept) and a fresh file starts, so it can no longer grow forever.
 struct DualWriter {
+    path: String,
     file: Option<std::fs::File>,
+    written: u64,
+}
+
+const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+impl DualWriter {
+    fn open(path: String) -> Self {
+        let written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mut w = DualWriter { path, file: None, written };
+        if w.written >= LOG_MAX_BYTES {
+            w.rotate();
+        } else {
+            w.file = std::fs::OpenOptions::new().create(true).append(true).open(&w.path).ok();
+        }
+        w
+    }
+
+    fn rotate(&mut self) {
+        self.file = None;
+        let _ = std::fs::rename(&self.path, format!("{}.1", self.path));
+        self.file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).ok();
+        self.written = 0;
+    }
 }
 
 impl std::io::Write for DualWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let _ = std::io::stderr().write_all(buf);
+        if self.written + buf.len() as u64 > LOG_MAX_BYTES {
+            self.rotate();
+        }
         if let Some(f) = self.file.as_mut() {
-            let _ = f.write_all(buf);
+            if f.write_all(buf).is_ok() {
+                self.written += buf.len() as u64;
+            }
         }
         Ok(buf.len())
     }
@@ -63,11 +94,6 @@ async fn main() -> Result<()> {
     let log_dir = format!("{}/.local/share/super-v-clipboard/logs", home_dir());
     let _ = std::fs::create_dir_all(&log_dir);
     let log_path = format!("{}/super-v-daemon.log", log_dir);
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .ok();
     /* env_logger defaults to `error`, which hid every info!() line this daemon
      * writes — the reason the log file stayed empty. Same default as the UI. */
     if std::env::var_os("RUST_LOG").is_none() {
@@ -84,9 +110,7 @@ async fn main() -> Result<()> {
             record.args()
         )
     });
-    builder.target(env_logger::Target::Pipe(Box::new(DualWriter {
-        file: log_file,
-    })));
+    builder.target(env_logger::Target::Pipe(Box::new(DualWriter::open(log_path.clone()))));
     builder.init();
     log::info!("--- super-v-daemon started (pid {}, log: {}) ---", std::process::id(), log_path);
 

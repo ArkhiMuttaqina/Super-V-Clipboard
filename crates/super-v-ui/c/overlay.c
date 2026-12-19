@@ -83,6 +83,13 @@ static PinCallback g_pin_cb = NULL;
 static MoveTopCallback g_move_top_cb = NULL;
 static RefreshHook g_refresh_hook = NULL;
 static UpdateHook g_live_update_hook = NULL;
+static LoadMoreHook g_load_more_hook = NULL;
+static HistorySearchHook g_history_search_hook = NULL;
+static HistoryResetHook g_history_reset_hook = NULL;
+static GtkWidget *g_clip_scroll = NULL;
+static GtkWidget *g_load_more_btn = NULL;
+static gboolean g_history_has_more = FALSE;
+static double g_keep_scroll = -1.0;
 static DeleteCallback g_delete_cb = NULL;
 static GlyphProvider g_glyph_provider = NULL;
 static ActivateHook g_activate_hook = NULL;
@@ -178,6 +185,9 @@ void super_v_ui_set_pin_callback(PinCallback cb) { g_pin_cb = cb; }
 void super_v_ui_set_move_top_callback(MoveTopCallback cb) { g_move_top_cb = cb; }
 void super_v_ui_set_refresh_hook(RefreshHook cb) { g_refresh_hook = cb; }
 void super_v_ui_set_live_update_hook(UpdateHook cb) { g_live_update_hook = cb; }
+void super_v_ui_set_load_more_hook(LoadMoreHook cb) { g_load_more_hook = cb; }
+void super_v_ui_set_history_search_hook(HistorySearchHook cb) { g_history_search_hook = cb; }
+void super_v_ui_set_history_reset_hook(HistoryResetHook cb) { g_history_reset_hook = cb; }
 void super_v_ui_set_delete_callback(DeleteCallback cb) { g_delete_cb = cb; }
 void super_v_ui_set_glyph_provider(GlyphProvider cb) { g_glyph_provider = cb; }
 void super_v_ui_set_glyph_groups_provider(const char *(*cb)(void)) { g_glyph_groups = cb; }
@@ -290,6 +300,8 @@ static void on_clipboard_text_ready(GObject *source, GAsyncResult *res, gpointer
     g_free(text);
 }
 
+static GMutex g_last_image_lock;
+static guint g_last_image_len;
 static void on_clipboard_changed(GdkClipboard *clipboard, gpointer data) {
     (void)data;
     if (g_skip_change) {
@@ -302,6 +314,10 @@ static void on_clipboard_changed(GdkClipboard *clipboard, gpointer data) {
         g_free(g_saved_clip);
         g_saved_clip = NULL;
     }
+    /* a real change: the next image read counts as new even if it is the same size */
+    g_mutex_lock(&g_last_image_lock);
+    g_last_image_len = 0;
+    g_mutex_unlock(&g_last_image_lock);
     gdk_clipboard_read_text_async(clipboard, NULL, on_clipboard_text_ready, NULL);
 }
 
@@ -895,6 +911,66 @@ void super_v_ui_clear_history_items(void) {
     }
 }
 
+/* ---- history pagination -------------------------------------------------
+ * The list holds one page (30 rows) and grows as the user scrolls near the
+ * bottom or presses "Load more". A rebuild (pin, delete, live update) keeps the
+ * scroll offset so the list does not jump back to the top. */
+static void maybe_load_more(void) {
+    if (!g_history_has_more || !g_load_more_hook || !g_clip_scroll) return;
+    if (!gtk_widget_get_mapped(g_clip_scroll)) return;
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(g_clip_scroll));
+    double room = gtk_adjustment_get_upper(adj)
+                - (gtk_adjustment_get_value(adj) + gtk_adjustment_get_page_size(adj));
+    if (room < 400.0) g_load_more_hook();
+}
+
+static void on_clip_adjustment_changed(GtkAdjustment *adj, gpointer data) {
+    (void)adj; (void)data;
+    maybe_load_more();
+}
+
+static void on_load_more_clicked(GtkButton *btn, gpointer data) {
+    (void)btn; (void)data;
+    if (g_load_more_hook) g_load_more_hook();
+}
+
+static gboolean restore_scroll_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
+    (void)clock;
+    static int ticks = 0;
+    if (g_keep_scroll < 0.0) { ticks = 0; return G_SOURCE_REMOVE; }
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(widget));
+    gtk_adjustment_set_value(adj, g_keep_scroll);
+    /* the new rows are laid out a frame or two after they are added */
+    if (fabs(gtk_adjustment_get_value(adj) - g_keep_scroll) < 1.0 || ++ticks > 8) {
+        g_keep_scroll = -1.0;
+        ticks = 0;
+        return G_SOURCE_REMOVE;
+    }
+    (void)data;
+    return G_SOURCE_CONTINUE;
+}
+
+void super_v_ui_history_begin_replace(int keep_scroll) {
+    g_keep_scroll = -1.0;
+    if (keep_scroll && g_clip_scroll) {
+        GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(g_clip_scroll));
+        g_keep_scroll = gtk_adjustment_get_value(adj);
+    } else if (g_clip_scroll) {
+        gtk_adjustment_set_value(
+            gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(g_clip_scroll)), 0.0);
+    }
+    super_v_ui_clear_history_items();
+}
+
+void super_v_ui_history_end(int has_more) {
+    g_history_has_more = has_more ? TRUE : FALSE;
+    if (g_load_more_btn) gtk_widget_set_visible(g_load_more_btn, g_history_has_more);
+    if (g_keep_scroll >= 0.0 && g_clip_scroll)
+        gtk_widget_add_tick_callback(g_clip_scroll, restore_scroll_tick, NULL, NULL);
+    /* content shorter than the viewport never scrolls: fill it from here */
+    maybe_load_more();
+}
+
 /* ----------------------------------------------------------------- glyphs */
 
 static GtkWidget *flow_for_tab(const char *tab) {
@@ -1452,6 +1528,8 @@ static void on_search_changed(GtkSearchEntry *entry, gpointer user_data) {
 
     if (strcmp(name, "clipboard") == 0) {
         gtk_list_box_invalidate_filter(GTK_LIST_BOX(g_clip_list));
+        /* the filter only sees loaded rows: tell Rust so it can load the rest */
+        if (g_history_search_hook) g_history_search_hook(q);
     } else if (strcmp(name, "emoji") == 0) {
         g_strlcpy(g_query_emoji, q, sizeof(g_query_emoji));
         g_offset_emoji = 0;
@@ -2191,6 +2269,8 @@ static void hide_main_window(void) {
     if (!g_main_window) return;
     close_open_dialog();
     gtk_widget_set_visible(g_main_window, FALSE);
+    /* drop the extra pages while hidden; the next show starts at page one */
+    if (g_history_reset_hook) g_history_reset_hook();
     schedule_idle_exit();
     malloc_trim(0);
 }
@@ -2223,6 +2303,66 @@ static const char *ext_for_mime(const char *mime) {
     return "png";
 }
 
+/* The last image sent to the daemon, as (mime, byte length). Showing the
+ * overlay re-reads the clipboard; a source that re-encodes the same picture on
+ * every read produced a new blob and a duplicate row per Win+V. Equal mime and
+ * length is the cheap "same picture" test; a real clipboard change resets it. */
+static char g_last_image_mime[48] = "";
+
+typedef struct {
+    GInputStream *stream;
+    char *mime;
+} ImageRead;
+
+static gboolean refresh_after_image_ingest(gpointer data) {
+    (void)data;
+    refresh_history_idle(NULL);
+    return G_SOURCE_REMOVE;
+}
+
+/* Reading the selection can block on the source application, and images are up
+ * to 16 MB: never do that on the GTK thread. */
+static gpointer image_read_worker(gpointer data) {
+    ImageRead *job = data;
+    GByteArray *bytes = g_byte_array_new();
+    unsigned char chunk[65536];
+    gssize got = 0;
+    while ((got = g_input_stream_read(job->stream, chunk, sizeof(chunk), NULL, NULL)) > 0) {
+        g_byte_array_append(bytes, chunk, (guint)got);
+        if (bytes->len > 16 * 1024 * 1024) break;
+    }
+    g_object_unref(job->stream);
+
+    gboolean same = FALSE;
+    if (bytes->len > 0) {
+        g_mutex_lock(&g_last_image_lock);
+        same = (bytes->len == g_last_image_len &&
+                strcmp(job->mime, g_last_image_mime) == 0);
+        if (!same) {
+            g_last_image_len = bytes->len;
+            g_strlcpy(g_last_image_mime, job->mime, sizeof(g_last_image_mime));
+        }
+        g_mutex_unlock(&g_last_image_lock);
+    }
+
+    if (bytes->len > 0 && !same) {
+        char path[256];
+        g_snprintf(path, sizeof(path), "/tmp/super-v-ui-clip-%" G_GINT64_FORMAT ".%s",
+            (gint64)g_get_monotonic_time(), ext_for_mime(job->mime));
+        if (g_file_set_contents(path, (const char *)bytes->data, (gssize)bytes->len, NULL)) {
+            if (g_getenv("SUPER_V_DEBUG_CLIPBOARD"))
+                g_printerr("IMG captured %s (%u bytes, %s)\n", path, bytes->len, job->mime);
+            if (g_image_hook) g_image_hook(path, job->mime);
+            /* the row only exists after the daemon stored it */
+            g_timeout_add(400, refresh_after_image_ingest, NULL);
+        }
+    }
+    g_byte_array_free(bytes, TRUE);
+    g_free(job->mime);
+    g_free(job);
+    return NULL;
+}
+
 static void on_image_stream_ready(GObject *source, GAsyncResult *res, gpointer data) {
     char *mime = (char *)data;
     GError *err = NULL;
@@ -2234,34 +2374,11 @@ static void on_image_stream_ready(GObject *source, GAsyncResult *res, gpointer d
         g_free(mime);
         return;
     }
-
-    GByteArray *bytes = g_byte_array_new();
-    unsigned char chunk[65536];
-    gssize got = 0;
-    while ((got = g_input_stream_read(stream, chunk, sizeof(chunk), NULL, NULL)) > 0) {
-        g_byte_array_append(bytes, chunk, (guint)got);
-        if (bytes->len > 16 * 1024 * 1024) break;
-    }
-    g_object_unref(stream);
-
-    if (bytes->len == 0) {
-        g_byte_array_free(bytes, TRUE);
-        g_free(mime);
-        return;
-    }
-
-    char path[256];
-    g_snprintf(path, sizeof(path), "/tmp/super-v-ui-clip-%" G_GINT64_FORMAT ".%s",
-        (gint64)g_get_monotonic_time(), ext_for_mime(mime));
-    g_file_set_contents(path, (const char *)bytes->data, (gssize)bytes->len, NULL);
-    if (g_getenv("SUPER_V_DEBUG_CLIPBOARD"))
-        g_printerr("IMG captured %s (%u bytes, %s)\n", path, bytes->len, mime);
-    g_byte_array_free(bytes, TRUE);
-
-    if (g_image_hook) g_image_hook(path, mime);
-    /* the row only exists after the daemon stored it */
-    g_timeout_add(400, refresh_history_idle, NULL);
-    g_free(mime);
+    ImageRead *job = g_new0(ImageRead, 1);
+    job->stream = stream;
+    job->mime = mime;
+    GThread *t = g_thread_new("sv-clipimg", image_read_worker, job);
+    g_thread_unref(t);
 }
 
 static void read_clipboard_image(GdkClipboard *clip) {
@@ -2336,6 +2453,7 @@ static GdkPixbuf *fit_pixbuf(GdkPixbuf *src, int size) {
  * decoded images for rows that scrolled out of view long ago. Budget bytes
  * instead: the cache now tops out around 6 MB whatever the thumb size is. */
 #define THUMB_CACHE_BYTES (6 * 1024 * 1024)
+#define PREVIEW_PX 720   /* decoded width of a history image preview */
 
 static GHashTable *g_thumb_cache = NULL;   /* "size|path" -> fitted GdkPixbuf */
 static gsize g_thumb_cache_bytes = 0;
@@ -2381,7 +2499,12 @@ static void deliver_thumb(gpointer data) {
     }
     if (ready->img) {
         /* already fitted by the worker; the row was ref'd for exactly this */
-        if (ready->pix) gtk_image_set_from_pixbuf(GTK_IMAGE(ready->img), ready->pix);
+        if (ready->pix) {
+            if (GTK_IS_PICTURE(ready->img))
+                gtk_picture_set_pixbuf(GTK_PICTURE(ready->img), ready->pix);
+            else
+                gtk_image_set_from_pixbuf(GTK_IMAGE(ready->img), ready->pix);
+        }
         if (g_getenv("SUPER_V_DEBUG_THUMBS")) {
             g_printerr("THUMB alloc w=%d h=%d pix=%dx%d\n",
                 gtk_widget_get_width(ready->img),
@@ -2432,10 +2555,11 @@ static gpointer thumb_worker(gpointer data) {
  * small square box. GtkPicture scales to the allocation, so the picture is as
  * wide as the panel and tall enough to actually recognise. */
 static GtkWidget *make_preview(const char *path) {
-    /* For a real file, new_for_filename decodes up front. set_filename() after
-     * creation defers the load, and nothing pumps the main loop between the
-     * row being added and the first paint — the picture stayed empty. */
-    GtkWidget *pic = gtk_picture_new_for_filename(path);
+    /* The picture used to be gtk_picture_new_for_filename(): a synchronous,
+     * full-resolution decode on the GTK thread for every image row on every
+     * rebuild (8 MB per 1080p screenshot). Decode and downscale on the thumb
+     * worker instead and hand the widget a PREVIEW_PX-wide pixbuf. */
+    GtkWidget *pic = gtk_picture_new();
     gtk_picture_set_can_shrink(GTK_PICTURE(pic), TRUE);
     gtk_picture_set_content_fit(GTK_PICTURE(pic), GTK_CONTENT_FIT_COVER);
     gtk_widget_set_hexpand(pic, TRUE);
@@ -2443,6 +2567,21 @@ static GtkWidget *make_preview(const char *path) {
     gtk_widget_set_valign(pic, GTK_ALIGN_START);
     gtk_widget_set_size_request(pic, -1, 240);
     gtk_widget_add_css_class(pic, "clip-preview");
+    if (!path || !*path) return pic;
+
+    char *key = thumb_cache_key(path, PREVIEW_PX);
+    GdkPixbuf *cached = g_thumb_cache ? g_hash_table_lookup(g_thumb_cache, key) : NULL;
+    g_free(key);
+    if (cached) {
+        gtk_picture_set_pixbuf(GTK_PICTURE(pic), cached);
+        return pic;
+    }
+    ThumbJob *job = g_new0(ThumbJob, 1);
+    job->path = g_strdup(path);
+    job->size = PREVIEW_PX;
+    job->img = (GtkWidget *)g_object_ref(pic);
+    GThread *thread = g_thread_new("sv-preview", thumb_worker, job);
+    g_thread_unref(thread);
     return pic;
 }
 
@@ -3823,7 +3962,7 @@ void super_v_ui_set_ai_models(const char *lines) {
         GtkWidget *check = gtk_check_button_new_with_label(model);
         gtk_check_button_set_active(GTK_CHECK_BUTTON(check), selected);
         g_signal_connect(check, "toggled", G_CALLBACK(on_ai_model_toggled), NULL);
-        g_object_set_data(G_OBJECT(check), "model", g_strdup(model));
+        g_object_set_data_full(G_OBJECT(check), "model", g_strdup(model), g_free);
         g_object_set_data(G_OBJECT(child), "check", check);
         g_object_set_data_full(G_OBJECT(child), "model", g_strdup(model), g_free);
         gtk_widget_add_css_class(check, "dim-label");
@@ -4098,7 +4237,22 @@ static GtkWidget *create_main_window(AdwApplication *app) {
     gtk_widget_set_vexpand(g_empty_label, TRUE);
 
     gtk_widget_set_vexpand(clip_scroll, TRUE);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(clip_scroll), g_clip_list);
+    g_clip_scroll = clip_scroll;
+    g_load_more_btn = gtk_button_new_with_label("Load more");
+    gtk_widget_add_css_class(g_load_more_btn, "flat");
+    gtk_widget_set_halign(g_load_more_btn, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_bottom(g_load_more_btn, 8);
+    gtk_widget_set_visible(g_load_more_btn, FALSE);
+    g_signal_connect(g_load_more_btn, "clicked", G_CALLBACK(on_load_more_clicked), NULL);
+    GtkWidget *clip_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_box_append(GTK_BOX(clip_box), g_clip_list);
+    gtk_box_append(GTK_BOX(clip_box), g_load_more_btn);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(clip_scroll), clip_box);
+    {
+        GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(clip_scroll));
+        g_signal_connect(vadj, "value-changed", G_CALLBACK(on_clip_adjustment_changed), NULL);
+        g_signal_connect(vadj, "changed", G_CALLBACK(on_clip_adjustment_changed), NULL);
+    }
 
     GtkWidget *clip_overlay = gtk_overlay_new();
     gtk_widget_set_vexpand(clip_overlay, TRUE);
@@ -4279,6 +4433,7 @@ static GtkWidget *create_main_window(AdwApplication *app) {
     return window;
 }
 
+static gboolean selftest_paging_step(gpointer data);
 static void on_app_activate(GtkApplication *app, gpointer user_data) {
     (void)user_data;
     if (g_main_window) {
@@ -4341,6 +4496,9 @@ static void on_app_activate(GtkApplication *app, gpointer user_data) {
     if (g_getenv("SUPER_V_SELFTEST_AI_CONFIG")) {
         g_timeout_add(1200, ai_config_test, NULL);
     }
+    if (g_getenv("SUPER_V_SELFTEST_PAGING")) {
+        g_timeout_add(2500, selftest_paging_step, GINT_TO_POINTER(0));
+    }
     if (g_getenv("SUPER_V_SNAPSHOT_PREFS")) {
         g_timeout_add(400, open_preferences_for_test, NULL);
     }
@@ -4359,6 +4517,29 @@ static void on_app_activate(GtkApplication *app, gpointer user_data) {
     if (g_getenv("SUPER_V_UI_SELFTEST")) {
         g_timeout_add(600, run_selftest, NULL);
     }
+}
+
+/* SUPER_V_SELFTEST_PAGING=1: scroll to the bottom a few times and print how
+ * many rows the list holds after each step (page size 30 => 30, 60, 90...). */
+static gboolean selftest_paging_step(gpointer data) {
+    int step = GPOINTER_TO_INT(data);
+    int rows = 0;
+    for (GtkWidget *w = g_clip_list ? gtk_widget_get_first_child(g_clip_list) : NULL; w;
+         w = gtk_widget_get_next_sibling(w))
+        if (!g_object_get_data(G_OBJECT(w), "super_v_section")) rows++;
+    printf("PAGING step=%d rows=%d has_more=%d load_more_visible=%d\n", step, rows,
+        g_history_has_more, g_load_more_btn ? gtk_widget_get_visible(g_load_more_btn) : -1);
+    fflush(stdout);
+    if (step >= 5) {
+        g_application_quit(G_APPLICATION(g_application_get_default()));
+        return G_SOURCE_REMOVE;
+    }
+    if (g_clip_scroll) {
+        GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(g_clip_scroll));
+        gtk_adjustment_set_value(adj, gtk_adjustment_get_upper(adj));
+    }
+    g_timeout_add(1500, selftest_paging_step, GINT_TO_POINTER(step + 1));
+    return G_SOURCE_REMOVE;
 }
 
 int super_v_ui_run_app(int argc, char **argv) {

@@ -1,5 +1,11 @@
-/* super-v-x11watch: polls the X11 CLIPBOARD selection (bridged to the Wayland
+/* super-v-x11watch: watches the X11 CLIPBOARD selection (bridged to the Wayland
  * clipboard by XWayland) and hands new content to super-v-ingest.
+ *
+ * Change detection is event driven (XFixes selection-owner notify). Fetching
+ * the selection transfers its whole content, so doing that every 150 ms made
+ * the owner re-encode images and burned CPU for nothing. A slow safety poll
+ * remains for bridges that fail to announce owner changes; without XFixes the
+ * old fixed-interval poll is used.
  *
  * Protocol notes:
  * - the selection is negotiated: ask TARGETS, then pick the best type there is,
@@ -8,8 +14,11 @@
  *   property updates terminated by a zero-length chunk;
  * - text/uri-list is a file or image reference, not text to paste.
  */
+#define _GNU_SOURCE
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
+#include <X11/extensions/Xfixes.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,20 +41,6 @@ static unsigned long long hash_bytes(const unsigned char *data, unsigned long le
         h *= 1099511628211ULL;
     }
     return h;
-}
-
-static int wait_selection_notify(void) {
-    for (int waited = 0; waited < 250; waited++) {
-        while (XPending(dpy)) {
-            XEvent ev;
-            XNextEvent(dpy, &ev);
-            if (ev.type == SelectionNotify) {
-                return ev.xselection.property != None;
-            }
-        }
-        usleep(2000);
-    }
-    return 0;
 }
 
 /* Reads the whole property, following INCR when the owner streams it. */
@@ -158,28 +153,12 @@ static int fetch(const char *target_name, unsigned char **out, unsigned long *ou
     return 0;
 }
 
-/* Returns 1 when the offered target list contains the given name. */
-static int has_target(const Atom *targets, unsigned long count, const char *name) {
-    if (!name) return 0;
-    Atom a = XInternAtom(dpy, name, False);
-    for (unsigned long i = 0; i < count; i++)
-        if (targets[i] == a) return 1;
-    return 0;
-}
-
-static int get_targets(Atom **out, unsigned long *count) {
-    unsigned char *data = NULL;
-    unsigned long len = 0;
-    if (!fetch("TARGETS", &data, &len)) return 0;
-    *out = (Atom *)data;
-    *count = len / sizeof(Atom);
-    return *count > 0;
-}
-
 static void ingest(const char *mime, const char *suffix, const unsigned char *data, unsigned long len) {
+    /* mkstemps: unpredictable name, O_EXCL, 0600. The old fixed per-pid name was
+     * both guessable in /tmp and never removed after the ingest. */
     char path[256];
-    snprintf(path, sizeof(path), "/tmp/super-v-x11-%lld.%s", (long long)getpid(), suffix);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    snprintf(path, sizeof(path), "/tmp/super-v-x11-XXXXXX.%s", suffix);
+    int fd = mkstemps(path, (int)strlen(suffix) + 1);
     if (fd < 0) return;
     unsigned long written = 0;
     while (written < len) {
@@ -210,7 +189,7 @@ static void ingest(const char *mime, const char *suffix, const unsigned char *da
             int status = 0;
             waitpid(pid, &status, 0);
         }
-        return;
+        break;
     }
     unlink(path);
 }
@@ -283,12 +262,56 @@ static const char *suffix_for(const char *mime) {
     return "txt";
 }
 
+static int xfixes_base = -1;
+static Atom clip_atom;
+
+/* Blocks until the CLIPBOARD owner changes (returns 1) or `timeout_ms` passes
+ * (returns 0, the safety poll). Falls back to a plain sleep without XFixes. */
+static int wait_for_change(int timeout_ms) {
+    if (xfixes_base < 0) {
+        usleep((useconds_t)timeout_ms * 1000);
+        return 0;
+    }
+    int changed = 0;
+    int budget = timeout_ms;
+    for (;;) {
+        while (XPending(dpy)) {
+            XEvent ev;
+            XNextEvent(dpy, &ev);
+            if (ev.type == xfixes_base + XFixesSelectionNotify &&
+                ((XFixesSelectionNotifyEvent *)&ev)->selection == clip_atom)
+                changed = 1;
+        }
+        if (changed) {
+            /* owners often change twice in a burst (clear, then set): settle */
+            usleep(60 * 1000);
+            while (XPending(dpy)) { XEvent ev; XNextEvent(dpy, &ev); }
+            return 1;
+        }
+        if (budget <= 0) return 0;
+        struct pollfd pfd = { .fd = ConnectionNumber(dpy), .events = POLLIN };
+        int step = budget > 500 ? 500 : budget;
+        poll(&pfd, 1, step);
+        budget -= step;
+    }
+}
+
 static int run(int interval_ms) {
     dpy = XOpenDisplay(NULL);
     if (!dpy) { fprintf(stderr, "super-v-x11watch: no X display\n"); return 1; }
     win = XCreateSimpleWindow(dpy, DefaultRootWindow(dpy), 0, 0, 1, 1, 0, 0, 0);
     XSelectInput(dpy, win, PropertyChangeMask);
     prop = XInternAtom(dpy, "SUPER_V_WATCH", False);
+    clip_atom = XInternAtom(dpy, "CLIPBOARD", False);
+    {
+        int err_base = 0;
+        if (XFixesQueryExtension(dpy, &xfixes_base, &err_base)) {
+            XFixesSelectSelectionInput(dpy, win, clip_atom, XFixesSetSelectionOwnerNotifyMask);
+            XFlush(dpy);
+        } else {
+            xfixes_base = -1;
+        }
+    }
     incr_atom = XInternAtom(dpy, "INCR", False);
     const int debug = getenv("SUPER_V_X11WATCH_DEBUG") != NULL;
 
@@ -344,7 +367,8 @@ static int run(int interval_ms) {
             XFree(data);
         }
 
-        usleep((useconds_t)interval_ms * 1000);
+        /* event driven: sleep until the owner changes, with a slow safety poll */
+        wait_for_change(xfixes_base >= 0 ? 3000 : interval_ms);
     }
     return 0;
 }

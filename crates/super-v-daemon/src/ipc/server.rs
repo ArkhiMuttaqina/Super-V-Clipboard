@@ -3,7 +3,7 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
@@ -12,9 +12,9 @@ use super_v_core::Database;
 use crate::keyboard_injector::KeyboardInjector;
 
 /// Cheap label for the log line: the JSON variant tag plus its id when present.
-fn request_kind(line: &str) -> String {
-    match serde_json::from_str::<IpcRequest>(line) {
-        Ok(IpcRequest::GetHistory { limit }) => format!("GetHistory({})", limit),
+fn request_kind(parsed: &Result<IpcRequest, serde_json::Error>) -> String {
+    match parsed {
+        Ok(IpcRequest::GetHistory { limit, offset }) => format!("GetHistory({}+{})", limit, offset),
         Ok(IpcRequest::PasteItem { id }) => format!("PasteItem({})", id),
         Ok(IpcRequest::TogglePin { id }) => format!("TogglePin({})", id),
         Ok(IpcRequest::DeleteItem { id }) => format!("DeleteItem({})", id),
@@ -81,19 +81,32 @@ impl IpcServer {
         injector: Arc<KeyboardInjector>,
     ) -> Result<()> {
         let (reader, mut writer) = stream.into_split();
-        let mut lines = BufReader::new(reader).lines();
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
 
-        while let Some(line) = lines.next_line().await? {
+        loop {
+            /* `lines()` buffers a line of any length; cap it so one runaway
+             * client cannot grow the daemon without bound. */
+            const MAX_LINE: u64 = 64 * 1024 * 1024;
+            line.clear();
+            let n = (&mut reader).take(MAX_LINE).read_line(&mut line).await?;
+            if n == 0 {
+                break;
+            }
+            if n as u64 >= MAX_LINE && !line.ends_with('\n') {
+                return Err(anyhow::anyhow!("request line exceeds {} bytes", MAX_LINE));
+            }
             if line.trim().is_empty() {
                 continue;
             }
 
             let request_started = std::time::Instant::now();
-            let request_label = request_kind(&line);
-            let response = match serde_json::from_str::<IpcRequest>(&line) {
-                Ok(IpcRequest::GetHistory { limit }) => {
+            let parsed = serde_json::from_str::<IpcRequest>(&line);
+            let request_label = request_kind(&parsed);
+            let response = match parsed {
+                Ok(IpcRequest::GetHistory { limit, offset }) => {
                     let db = db.lock().await;
-                    match db.list_recent(limit) {
+                    match db.list_recent_page(limit, offset) {
                         Ok(items) => IpcResponse::History(items),
                         Err(e) => IpcResponse::Error(e.to_string()),
                     }
@@ -226,6 +239,10 @@ impl IpcServer {
                 IpcResponse::Error(e) => log::warn!(
                     "{} failed after {:?}: {}",
                     request_label, request_started.elapsed(), e),
+                /* The overlay polls GetHistory once a second while visible; at info
+                 * level that is ~86k journal lines a day. */
+                _ if request_label.starts_with("GetHistory") =>
+                    log::debug!("{} ok in {:?}", request_label, request_started.elapsed()),
                 _ => log::info!("{} ok in {:?}", request_label, request_started.elapsed()),
             }
             let mut out = serde_json::to_string(&response)?;

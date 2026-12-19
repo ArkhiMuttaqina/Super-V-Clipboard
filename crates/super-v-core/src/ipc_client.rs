@@ -52,7 +52,11 @@ impl IpcClient {
     }
 
     pub async fn get_history(&mut self, limit: usize) -> Result<Vec<ClipboardItem>> {
-        match self.send_request(&IpcRequest::GetHistory { limit }).await? {
+        self.get_history_page(0, limit).await
+    }
+
+    pub async fn get_history_page(&mut self, offset: usize, limit: usize) -> Result<Vec<ClipboardItem>> {
+        match self.send_request(&IpcRequest::GetHistory { limit, offset }).await? {
             IpcResponse::History(items) => Ok(items),
             IpcResponse::Error(e) => Err(anyhow!("Daemon error: {}", e)),
             other => Err(anyhow!("Unexpected response: {:?}", other)),

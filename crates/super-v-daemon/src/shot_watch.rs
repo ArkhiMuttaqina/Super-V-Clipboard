@@ -83,9 +83,11 @@ pub fn spawn(db: Arc<Mutex<Database>>, blobs: Arc<BlobStore>) {
                     if !fresh {
                         continue;
                     }
-                    let bytes = match std::fs::read(&path) {
-                        Ok(bytes) => bytes,
-                        Err(_) => continue,
+                    /* screenshots are MBs: do not stall a runtime thread on the read */
+                    let read_path = path.clone();
+                    let bytes = match tokio::task::spawn_blocking(move || std::fs::read(read_path)).await {
+                        Ok(Ok(bytes)) => bytes,
+                        _ => continue,
                     };
                     if bytes.len() < 64 {
                         continue;
@@ -100,6 +102,8 @@ pub fn spawn(db: Arc<Mutex<Database>>, blobs: Arc<BlobStore>) {
                 }
             }
             primed = true;
+            /* forget files that were deleted, so the set tracks the folder */
+            seen.retain(|p| p.exists());
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });

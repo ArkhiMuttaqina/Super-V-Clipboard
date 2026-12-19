@@ -6,8 +6,12 @@ use crate::ClipboardItem;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum IpcRequest {
-    /// Request recent clipboard history
-    GetHistory { limit: usize },
+    /// Request one page of clipboard history (`offset` rows skipped)
+    GetHistory {
+        limit: usize,
+        #[serde(default)]
+        offset: usize,
+    },
     /// Select item and trigger synthetic paste
     PasteItem { id: i64 },
     /// Toggle pin state for an item

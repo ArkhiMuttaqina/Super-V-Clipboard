@@ -103,7 +103,8 @@ impl Database {
              CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
                  INSERT INTO entries_fts(entries_fts, rowid, text) VALUES('delete', old.id, old.text);
              END;
-             CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE ON entries BEGIN
+             DROP TRIGGER IF EXISTS entries_au;
+             CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE OF text ON entries BEGIN
                  INSERT INTO entries_fts(entries_fts, rowid, text) VALUES('delete', old.id, old.text);
                  INSERT INTO entries_fts(rowid, text) VALUES (new.id, new.text);
              END;",
@@ -113,6 +114,12 @@ impl Database {
         let _ = conn.execute("ALTER TABLE entries ADD COLUMN is_sensitive BOOLEAN NOT NULL DEFAULT 0", []);
 
         Ok(Self { conn })
+    }
+
+    /// `last_insert_rowid()` is stale after an upsert that took the conflict
+    /// branch, so ask for the row by its unique hash instead.
+    fn id_for_hash(&self, hash: &str) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT id FROM entries WHERE hash = ?1", params![hash], |r| r.get(0))?)
     }
 
     pub fn insert_or_touch(&mut self, mime: &str, data: &[u8], text: Option<&str>) -> Result<ClipboardItem> {
@@ -133,7 +140,7 @@ impl Database {
             params![hash, mime, text, category.as_str(), is_sensitive, data.len(), now],
         )?;
 
-        let id = self.conn.last_insert_rowid();
+        let id = self.id_for_hash(&hash)?;
 
         Ok(ClipboardItem {
             id: Some(id),
@@ -172,7 +179,7 @@ impl Database {
             params![hash, mime, category.as_str(), path.to_string_lossy().to_string(), data.len(), now],
         )?;
 
-        let id = self.conn.last_insert_rowid();
+        let id = self.id_for_hash(&hash)?;
         Ok(ClipboardItem {
             id: Some(id),
             hash,
@@ -321,35 +328,41 @@ impl Database {
     }
 
     pub fn list_ordered(&self, limit: usize, sort: SortOrder) -> Result<Vec<ClipboardItem>> {
+        self.list_page(limit, 0, sort)
+    }
+
+    /// One page of history. `id DESC` breaks `created_at` ties (one-second
+    /// resolution) so consecutive pages never repeat or skip a row.
+    pub fn list_page(&self, limit: usize, offset: usize, sort: SortOrder) -> Result<Vec<ClipboardItem>> {
         let query = match sort {
             SortOrder::Recent => {
                 "SELECT id, hash, mime, text, category, blob_path, is_pinned, is_sensitive, byte_size, created_at
                  FROM entries
-                 ORDER BY created_at DESC
-                 LIMIT ?1"
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?1 OFFSET ?2"
             }
             SortOrder::PinnedFirst => {
                 "SELECT id, hash, mime, text, category, blob_path, is_pinned, is_sensitive, byte_size, created_at
                  FROM entries
-                 ORDER BY is_pinned DESC, created_at DESC
-                 LIMIT ?1"
+                 ORDER BY is_pinned DESC, created_at DESC, id DESC
+                 LIMIT ?1 OFFSET ?2"
             }
             SortOrder::Alphabetical => {
                 "SELECT id, hash, mime, text, category, blob_path, is_pinned, is_sensitive, byte_size, created_at
                  FROM entries
-                 ORDER BY text ASC
-                 LIMIT ?1"
+                 ORDER BY text ASC, id DESC
+                 LIMIT ?1 OFFSET ?2"
             }
             SortOrder::SizeDesc => {
                 "SELECT id, hash, mime, text, category, blob_path, is_pinned, is_sensitive, byte_size, created_at
                  FROM entries
-                 ORDER BY byte_size DESC
-                 LIMIT ?1"
+                 ORDER BY byte_size DESC, id DESC
+                 LIMIT ?1 OFFSET ?2"
             }
         };
 
         let mut stmt = self.conn.prepare(query)?;
-        let rows = stmt.query_map([limit], |row| {
+        let rows = stmt.query_map([limit as i64, offset as i64], |row| {
             let cat_str: String = row.get(4)?;
             let category = match cat_str.as_str() {
                 "url" => ContentCategory::Url,
@@ -412,7 +425,11 @@ impl Database {
     }
 
     pub fn list_recent(&self, limit: usize) -> Result<Vec<ClipboardItem>> {
-        self.list_ordered(limit, SortOrder::PinnedFirst)
+        self.list_page(limit, 0, SortOrder::PinnedFirst)
+    }
+
+    pub fn list_recent_page(&self, limit: usize, offset: usize) -> Result<Vec<ClipboardItem>> {
+        self.list_page(limit, offset, SortOrder::PinnedFirst)
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<ClipboardItem>> {

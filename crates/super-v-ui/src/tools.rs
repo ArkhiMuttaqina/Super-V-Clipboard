@@ -342,17 +342,6 @@ extern "C" fn deliver_ai_result(data: *mut c_void) {
     }
 }
 
-fn cli_version(bin: &str) -> Option<String> {
-    let out = std::process::Command::new(bin).arg("--version").output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().next().unwrap_or("").trim();
-    if line.is_empty() {
-        None
-    } else {
-        Some(line.chars().take(48).collect())
-    }
-}
-
 fn push_provider_items() {
     let mut lines = String::new();
     lines.push_str("auto	Auto detect");
@@ -365,11 +354,14 @@ fn push_provider_items() {
         ("codex-cli", "codex", "codex CLI"),
         ("antigravity", "antigravity", "antigravity CLI"),
     ] {
-        if let Some(version) = cli_version(bin) {
+        /* PATH lookup only. Running `<bin> --version` here used to execute the
+         * real CLI on every startup, and `antigravity` is a wrapper around an
+         * Electron AppImage, so the first Win+V launched the whole IDE. */
+        if which(bin) {
             lines.push('\n');
             lines.push_str(value);
             lines.push('\t');
-            lines.push_str(&format!("{label} · {version}"));
+            lines.push_str(label);
         }
     }
     if let Ok(c) = CString::new(lines) {
