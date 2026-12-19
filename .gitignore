@@ -6,3 +6,6 @@ blobs/
 .omp/
 __pycache__/
 *.pyc
+stage/
+dist/
+out/

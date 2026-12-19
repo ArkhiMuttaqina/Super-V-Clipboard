@@ -1,5 +1,5 @@
 # Builds the .deb and .rpm from the tree `make install-system` stages.
-# Env: VERSION, NFPM_DEPENDS_* are set by the release workflow.
+# Env: VERSION is set by packaging/scripts/build-package.sh.
 name: super-v-clipboard
 arch: amd64
 platform: linux
