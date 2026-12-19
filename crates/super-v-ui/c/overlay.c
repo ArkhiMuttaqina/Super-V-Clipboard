@@ -1935,7 +1935,9 @@ void super_v_ui_show_about(void *parent_window) {
     adw_preferences_dialog_add(ADW_PREFERENCES_DIALOG(dialog), page);
 
     AdwPreferencesGroup *app_group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
-    adw_preferences_group_set_title(app_group, "Super-V Clipboard 0.1.0");
+    char *about_title = g_strdup_printf("Super-V Clipboard %s", SUPER_V_VERSION);
+    adw_preferences_group_set_title(app_group, about_title);
+    g_free(about_title);
     adw_preferences_group_set_description(app_group,
         "Windows-style clipboard, emoji and GIF picker for GNOME, Hyprland and X11.");
     adw_preferences_page_add(page, app_group);
@@ -3343,6 +3345,14 @@ static gboolean extension_installed(void) {
     gboolean ok = g_file_test(entry, G_FILE_TEST_IS_REGULAR);
     g_free(entry);
     g_free(dir);
+    /* a distro package installs system-wide, e.g. /usr/share/gnome-shell/extensions */
+    const char *const *sys = g_get_system_data_dirs();
+    for (int i = 0; !ok && sys && sys[i]; i++) {
+        char *p = g_build_filename(sys[i], "gnome-shell", "extensions",
+                                   super_v_ui_extension_uuid(), "extension.js", NULL);
+        ok = g_file_test(p, G_FILE_TEST_IS_REGULAR);
+        g_free(p);
+    }
     return ok;
 }
 

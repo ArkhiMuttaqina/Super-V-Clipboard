@@ -1,0 +1,315 @@
+name: Release
+
+# Every push to main that carries a releasable Conventional Commit (feat, fix,
+# perf, or a breaking change) cuts a release: version bump, native packages for
+# Ubuntu/Debian/Fedora/Arch, a generic tarball, a GitHub release, then the AUR
+# and the apt/rpm repositories. docs/chore/ci-only pushes release nothing.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', '.github/dependabot.yml']
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Force a bump level (auto = from commit messages)
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Decide version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      release: ${{ steps.next.outputs.release }}
+      version: ${{ steps.next.outputs.version }}
+      tag: ${{ steps.next.outputs.tag }}
+      previous: ${{ steps.next.outputs.previous }}
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: next
+        run: packaging/scripts/next-version.sh "${{ inputs.bump || 'auto' }}"
+
+      # The bump is committed back to main so Cargo.toml, Cargo.lock and the
+      # tag always agree. [skip ci] stops that commit from triggering anything.
+      - id: commit
+        run: |
+          if [ "${{ steps.next.outputs.release }}" = "true" ]; then
+            current=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+            if [ "$current" != "${{ steps.next.outputs.version }}" ]; then
+              packaging/scripts/bump-version.sh "${{ steps.next.outputs.version }}"
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git commit -am "chore(release): v${{ steps.next.outputs.version }} [skip ci]"
+              git push origin HEAD:${{ github.ref_name }}
+            fi
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  deb:
+    name: ${{ matrix.tag }} (.deb)
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { image: 'ubuntu:24.04', tag: ubuntu-24.04 }
+          - { image: 'debian:trixie', tag: debian-13 }
+    steps:
+      - name: Bootstrap (git is needed before checkout)
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: packaging/scripts/deps.sh deb
+      - run: packaging/scripts/build-package.sh deb ${{ matrix.tag }}
+      - name: Generic tarball (Ubuntu build, oldest glibc we ship)
+        if: matrix.tag == 'ubuntu-24.04'
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          make dist
+          cp dist/*.tar.gz out/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-${{ matrix.tag }}
+          path: out/*
+          if-no-files-found: error
+
+  rpm:
+    name: ${{ matrix.tag }} (.rpm)
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { image: 'fedora:42', tag: fedora-42 }
+          - { image: 'fedora:43', tag: fedora-43 }
+    steps:
+      - name: Bootstrap
+        run: dnf -y -q install git tar gzip
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: packaging/scripts/deps.sh rpm
+      - run: packaging/scripts/build-package.sh rpm ${{ matrix.tag }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-${{ matrix.tag }}
+          path: out/*
+          if-no-files-found: error
+
+  arch:
+    name: Arch Linux (.pkg.tar.zst)
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Bootstrap (makepkg refuses to run as root)
+        run: |
+          pacman -Syu --noconfirm git rust gtk4 libadwaita libx11 libxfixes libxtst wayland pkgconf
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          chown -R builder "$GITHUB_WORKSPACE"
+          su builder -c "git config --global --add safe.directory '$GITHUB_WORKSPACE' && cd '$GITHUB_WORKSPACE' && packaging/scripts/build-arch.sh"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-arch
+          path: out/*.pkg.tar.zst
+          if-no-files-found: error
+
+  publish:
+    name: GitHub release
+    needs: [version, deb, rpm, arch]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: pkg-*
+          path: assets
+          merge-multiple: true
+      - name: Checksums and notes
+        run: |
+          (cd assets && sha256sum * > SHA256SUMS)
+          {
+            packaging/scripts/changelog.sh "${{ needs.version.outputs.previous }}"
+            echo '### Install'
+            echo '- **Arch**: `yay -S super-v-clipboard` (or `-git` to follow main)'
+            echo '- **Ubuntu / Debian**: `sudo apt install ./super-v-clipboard_*_ubuntu-24.04_amd64.deb` (use the `debian-13` file on Debian)'
+            echo '- **Fedora**: `sudo dnf install ./super-v-clipboard_*_fedora-*_amd64.rpm`'
+            echo '- **Any other distro**: `sudo tar -C / -xzf super-v-clipboard-*-linux-x86_64.tar.gz`'
+            echo
+            echo 'Then log out and back in once. Verify downloads against `SHA256SUMS`.'
+          } > notes.md
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ needs.version.outputs.tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" assets/* --clobber
+          else
+            gh release create "$tag" assets/* --target "${{ needs.version.outputs.sha }}" \
+              --title "$tag" --notes-file notes.md
+          fi
+
+  aur:
+    name: Publish to AUR
+    needs: [version, publish]
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    env:
+      AUR_SSH_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+    steps:
+      - name: Skip notice
+        if: env.AUR_SSH_KEY == ''
+        run: echo "::notice::AUR_SSH_PRIVATE_KEY is not set; skipping the AUR push."
+      - name: Bootstrap
+        if: env.AUR_SSH_KEY != ''
+        run: pacman -Syu --noconfirm git openssh pacman-contrib
+      - uses: actions/checkout@v7
+        if: env.AUR_SSH_KEY != ''
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - name: Push PKGBUILDs
+        if: env.AUR_SSH_KEY != ''
+        run: |
+          set -euo pipefail
+          version="${{ needs.version.outputs.version }}"
+          useradd -m builder
+          install -d -m 700 -o builder -g builder /home/builder/.ssh
+          printf '%s\n' "$AUR_SSH_KEY" > /home/builder/.ssh/id_ed25519
+          chmod 600 /home/builder/.ssh/id_ed25519
+          ssh-keyscan aur.archlinux.org > /home/builder/.ssh/known_hosts 2>/dev/null
+          chown -R builder:builder /home/builder/.ssh "$GITHUB_WORKSPACE"
+          cat > /tmp/push.sh <<'PUSH'
+          set -euo pipefail
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/id_ed25519 -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for pkg in super-v-clipboard super-v-clipboard-git; do
+            work=$(mktemp -d); git clone "ssh://aur@aur.archlinux.org/$pkg.git" "$work"
+            if [ "$pkg" = super-v-clipboard ]; then src=PKGBUILD; else src=PKGBUILD-git; fi
+            cp "$WS/packaging/arch/$src" "$work/PKGBUILD"
+            cp "$WS/packaging/arch/super-v-clipboard.install" "$work/"
+            cd "$work"
+            if [ "$pkg" = super-v-clipboard ]; then
+              sed -i "s/^pkgver=.*/pkgver=$VERSION/; s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+              updpkgsums
+            fi
+            makepkg --printsrcinfo > .SRCINFO
+            git add PKGBUILD .SRCINFO super-v-clipboard.install
+            git diff --cached --quiet || { git commit -m "Update to $VERSION"; git push origin HEAD:master; }
+            cd - >/dev/null
+          done
+          PUSH
+          su builder -c "WS='$GITHUB_WORKSPACE' VERSION='$version' bash /tmp/push.sh"
+
+  repos:
+    name: apt and rpm repositories (GitHub Pages)
+    needs: [version, publish]
+    # Opt in once: Settings > Pages > Source "GitHub Actions", then set the
+    # repository variable PAGES_REPOS=true.
+    if: vars.PAGES_REPOS == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      GPG_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: pkg-*
+          path: assets
+      - name: Build repositories
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends dpkg-dev apt-utils createrepo-c gnupg
+          mkdir -p site
+          if [ -n "$GPG_KEY" ]; then
+            echo "$GPG_KEY" | gpg --batch --import
+            KEYID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/{print $5; exit}')
+            gpg --export "$KEYID" > site/key.gpg
+          fi
+          for d in ubuntu-24.04 debian-13; do
+            mkdir -p "site/apt/$d"; cp assets/pkg-$d/*.deb "site/apt/$d/"
+            (cd "site/apt/$d" && dpkg-scanpackages . > Packages && gzip -kf Packages && apt-ftparchive release . > Release)
+            if [ -n "$GPG_KEY" ]; then
+              (cd "site/apt/$d" && gpg --batch --yes --clearsign -o InRelease Release && gpg --batch --yes -abs -o Release.gpg Release)
+            fi
+          done
+          for d in fedora-42 fedora-43; do
+            mkdir -p "site/rpm/$d"; cp assets/pkg-$d/*.rpm "site/rpm/$d/"
+            createrepo_c "site/rpm/$d"
+            if [ -n "$GPG_KEY" ]; then gpg --batch --yes --detach-sign --armor "site/rpm/$d/repodata/repomd.xml"; fi
+          done
+          if [ -n "$GPG_KEY" ]; then
+            apt_opt='[signed-by=/etc/apt/keyrings/super-v.gpg]'; rpm_gpg=1
+          else
+            apt_opt='[trusted=yes]'; rpm_gpg=0
+          fi
+          base="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}"
+          cat > site/index.html <<HTML
+          <!doctype html><meta charset=utf-8><title>Super-V Clipboard packages</title>
+          <h1>Super-V Clipboard</h1>
+          <h2>Ubuntu 24.04 / Debian 13</h2>
+          <pre>curl -fsSL $base/key.gpg | sudo tee /etc/apt/keyrings/super-v.gpg >/dev/null
+          echo "deb $apt_opt $base/apt/ubuntu-24.04 ./" | sudo tee /etc/apt/sources.list.d/super-v.list
+          sudo apt update &amp;&amp; sudo apt install super-v-clipboard</pre>
+          <h2>Fedora 42 / 43</h2>
+          <pre>sudo tee /etc/yum.repos.d/super-v.repo &lt;&lt;EOF
+          [super-v]
+          name=Super-V Clipboard
+          baseurl=$base/rpm/fedora-\$releasever
+          enabled=1
+          gpgcheck=0
+          repo_gpgcheck=$rpm_gpg
+          gpgkey=$base/key.gpg
+          EOF
+          sudo dnf install super-v-clipboard</pre>
+          HTML
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5
