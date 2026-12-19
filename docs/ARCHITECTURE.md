@@ -8,7 +8,7 @@
   - **GNOME Shell (GNOME 50, 51.1+ Wayland)**
   - **Hyprland & wlroots (Sway, River, Wayfire)**
   - **Standard X11 (i3, bspwm, XFCE, GNOME X11)**
-- **Language Stack:** **Rust** (Safety, async runtime, SQLite FTS5, IPC daemon) + **C** (direct Wayland protocol bindings, X11 `libX11`/`libXtst`, low-level virtual device glue).
+- **Language Stack:** **Rust** (Safety, async runtime, SQLite FTS5, IPC daemon) + **C** (direct Wayland protocol bindings, X11 `libX11`/`libXfixes`/`libXtst`, low-level virtual device glue).
 - **UI Framework:** **GTK4 + libadwaita** with `gtk4-layer-shell` for Hyprland/wlroots and custom surface integration for GNOME Shell.
 
 ---

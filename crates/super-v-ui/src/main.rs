@@ -27,6 +27,9 @@ type ClipTextHook = extern "C" fn(text: *const c_char);
 type ImageHook = extern "C" fn(path: *const c_char, mime: *const c_char);
 type RefreshHook = extern "C" fn();
 type UpdateHook = extern "C" fn();
+type LoadMoreHook = extern "C" fn();
+type HistorySearchHook = extern "C" fn(query: *const c_char);
+type HistoryResetHook = extern "C" fn();
 
 #[allow(dead_code)]
 extern "C" {
@@ -56,6 +59,11 @@ extern "C" {
     fn super_v_ui_set_refresh_hook(cb: RefreshHook);
     fn super_v_ui_set_start_hidden(hidden: c_int);
     fn super_v_ui_set_live_update_hook(cb: UpdateHook);
+    fn super_v_ui_set_load_more_hook(cb: LoadMoreHook);
+    fn super_v_ui_set_history_search_hook(cb: HistorySearchHook);
+    fn super_v_ui_set_history_reset_hook(cb: HistoryResetHook);
+    fn super_v_ui_history_begin_replace(keep_scroll: c_int);
+    fn super_v_ui_history_end(has_more: c_int);
     fn super_v_ui_set_api_key_text(key: *const c_char);
     fn super_v_ui_report_provider_test(message: *const c_char);
     fn super_v_ui_set_log_path(path: *const c_char);
@@ -855,11 +863,8 @@ extern "C" fn on_clear_all_requested() {
                 }
             }
             /* Re-read so the list reflects the wipe. */
-            let items = match super_v_core::ipc_client::IpcClient::connect(SOCKET).await {
-                Ok(mut client) => client.get_history(80).await.unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
-            post_history(items, false);
+            let gen = REPLACE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            fetch_replace(gen, PAGE, false, true).await;
         });
     }
 }
@@ -1125,84 +1130,229 @@ fn worker() -> Option<&'static tokio::runtime::Runtime> {
     WORKER.get()
 }
 
-/// (items, dedupe) delivered on the GTK thread.
-extern "C" fn deliver_history(data: *mut std::ffi::c_void) {
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-    static LAST_TOP: AtomicI64 = AtomicI64::new(-1);
-    static LAST_COUNT: AtomicUsize = AtomicUsize::new(0);
+/* ---- history pagination ---------------------------------------------------
+ * The list shows one page and grows on demand (scroll near the bottom or the
+ * "Load more" button). Replace rebuilds the extent already loaded, Append adds
+ * the next page, Head is the cheap once-a-second poll: only the first page is
+ * fetched and compared, and a change triggers a Replace. All state lives on
+ * the GTK thread. */
+const PAGE: usize = 30;
+const SEARCH_CAP: usize = 500;
+
+type Item = super_v_core::ClipboardItem;
+
+enum HistMsg {
+    Replace { gen: u64, items: Vec<Item>, has_more: bool, keep_scroll: bool },
+    Append { offset: usize, items: Vec<Item>, has_more: bool },
+    Head { items: Vec<Item> },
+    Fail,
+}
+
+#[derive(Default)]
+struct Hist {
+    loaded: usize,
+    has_more: bool,
+    shown: std::collections::HashSet<i64>,
+    loading: bool,
+    query: bool,
+    head_sig: u64,
+}
+
+thread_local! {
+    static HIST: std::cell::RefCell<Hist> = std::cell::RefCell::new(Hist::default());
+}
+static REPLACE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Newest page fingerprint: ids, pin/sensitive flags, timestamps and sizes, so
+/// a pin or a re-copy is noticed and not just a new top row.
+fn head_signature(items: &[Item]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for i in items.iter().take(PAGE) {
+        (i.id, i.is_pinned, i.is_sensitive, i.created_at, i.byte_size).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn post_msg(msg: HistMsg) {
+    let payload = Box::into_raw(Box::new(msg)) as *mut std::ffi::c_void;
+    unsafe { super_v_ui_post_to_main(deliver_hist, payload) };
+}
+
+extern "C" fn deliver_hist(data: *mut std::ffi::c_void) {
     if data.is_null() {
         return;
     }
-    let (items, dedupe) = unsafe {
-        *Box::from_raw(data as *mut (Vec<super_v_core::ClipboardItem>, bool))
-    };
-    if dedupe {
-        let (top, count) = history_signature(&items);
-        if top == LAST_TOP.load(Ordering::Relaxed) && count == LAST_COUNT.load(Ordering::Relaxed) {
-            return;
+    let msg = unsafe { *Box::from_raw(data as *mut HistMsg) };
+    match msg {
+        HistMsg::Fail => HIST.with(|h| h.borrow_mut().loading = false),
+        HistMsg::Replace { gen, items, has_more, keep_scroll } => {
+            if gen != REPLACE_GEN.load(std::sync::atomic::Ordering::Relaxed) {
+                return; /* a newer request is on its way */
+            }
+            HIST.with(|h| {
+                let mut h = h.borrow_mut();
+                h.shown = items.iter().filter_map(|i| i.id).collect();
+                h.loaded = items.len();
+                h.has_more = has_more;
+                h.loading = false;
+                h.head_sig = head_signature(&items);
+            });
+            unsafe { super_v_ui_history_begin_replace(keep_scroll as c_int) };
+            populate_history(items);
+            unsafe { super_v_ui_history_end(has_more as c_int) };
         }
-        LAST_TOP.store(top, Ordering::Relaxed);
-        LAST_COUNT.store(count, Ordering::Relaxed);
+        HistMsg::Append { offset, items, has_more } => {
+            let fresh: Vec<Item> = HIST.with(|h| {
+                let mut h = h.borrow_mut();
+                h.loading = false;
+                if offset != h.loaded {
+                    return Vec::new(); /* list was rebuilt meanwhile */
+                }
+                h.loaded = offset + items.len();
+                h.has_more = has_more;
+                /* rows copied while paging shift the offsets: skip repeats */
+                items.into_iter()
+                    .filter(|i| i.id.map(|id| h.shown.insert(id)).unwrap_or(true))
+                    .collect()
+            });
+            populate_history(fresh);
+            let more = HIST.with(|h| h.borrow().has_more);
+            unsafe { super_v_ui_history_end(more as c_int) };
+        }
+        HistMsg::Head { items } => {
+            let (changed, extent) = HIST.with(|h| {
+                let h = h.borrow();
+                let sig = head_signature(&items);
+                let extent = if h.query { SEARCH_CAP } else { h.loaded.max(PAGE) };
+                (!h.loading && sig != h.head_sig, extent)
+            });
+            if changed {
+                request_replace(extent, true, false);
+            }
+        }
     }
-    unsafe { super_v_ui_clear_history_items() };
-    populate_history(items);
 }
 
-fn post_history(items: Vec<super_v_core::ClipboardItem>, dedupe: bool) {
-    let payload = Box::into_raw(Box::new((items, dedupe))) as *mut std::ffi::c_void;
-    unsafe { super_v_ui_post_to_main(deliver_history, payload) };
+/// Fetch rows [0, target) and rebuild the list with them. GTK thread only.
+fn request_replace(target: usize, keep_scroll: bool, empty_on_err: bool) {
+    let gen = REPLACE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    HIST.with(|h| h.borrow_mut().loading = true);
+    if let Some(rt) = worker() {
+        rt.spawn(async move { fetch_replace(gen, target, keep_scroll, empty_on_err).await });
+    }
 }
 
-/// Newest id plus row count: cheap way to notice that the daemon stored something.
-fn history_signature(items: &[super_v_core::ClipboardItem]) -> (i64, usize) {
-    let top = items.first().and_then(|i| i.id).unwrap_or(0);
-    (top, items.len())
+async fn fetch_replace(gen: u64, target: usize, keep_scroll: bool, empty_on_err: bool) {
+    let fetched = match super_v_core::ipc_client::IpcClient::connect(SOCKET).await {
+        Ok(mut client) => client.get_history_page(0, target + 1).await.ok(),
+        Err(_) => None,
+    };
+    match fetched {
+        Some(mut items) => {
+            let has_more = items.len() > target;
+            items.truncate(target);
+            post_msg(HistMsg::Replace { gen, items, has_more, keep_scroll });
+        }
+        None if empty_on_err => {
+            post_msg(HistMsg::Replace { gen, items: Vec::new(), has_more: false, keep_scroll: false })
+        }
+        None => post_msg(HistMsg::Fail),
+    }
+}
+
+extern "C" fn on_load_more() {
+    let offset = HIST.with(|h| {
+        let mut h = h.borrow_mut();
+        if h.loading || !h.has_more {
+            return None;
+        }
+        h.loading = true;
+        Some(h.loaded)
+    });
+    let Some(offset) = offset else { return };
+    let Some(rt) = worker() else { return };
+    rt.spawn(async move {
+        let fetched = match super_v_core::ipc_client::IpcClient::connect(SOCKET).await {
+            Ok(mut client) => client.get_history_page(offset, PAGE + 1).await.ok(),
+            Err(_) => None,
+        };
+        match fetched {
+            Some(mut items) => {
+                let has_more = items.len() > PAGE;
+                items.truncate(PAGE);
+                post_msg(HistMsg::Append { offset, items, has_more });
+            }
+            None => post_msg(HistMsg::Fail),
+        }
+    });
+}
+
+/// The row filter only sees loaded rows. While a query is active load up to
+/// SEARCH_CAP rows so it covers the history; when it is cleared fall back to
+/// one page.
+extern "C" fn on_history_search(query: *const c_char) {
+    let active = !query.is_null()
+        && !unsafe { CStr::from_ptr(query) }.to_string_lossy().trim().is_empty();
+    let action = HIST.with(|h| {
+        let mut h = h.borrow_mut();
+        let was = h.query;
+        h.query = active;
+        if active && !was && h.has_more {
+            Some(SEARCH_CAP)
+        } else if !active && was && h.loaded > PAGE {
+            Some(PAGE)
+        } else {
+            None
+        }
+    });
+    if let Some(target) = action {
+        request_replace(target, false, false);
+    }
+}
+
+/// Overlay hidden: drop the extra pages so memory returns to one page's worth
+/// and the next Win+V starts at the top.
+extern "C" fn on_history_reset() {
+    let collapse = HIST.with(|h| {
+        let h = h.borrow();
+        h.loaded > PAGE && !h.query
+    });
+    if collapse {
+        request_replace(PAGE, false, false);
+    }
 }
 
 extern "C" fn on_live_update() {
+    if HIST.with(|h| h.borrow().loading) {
+        return;
+    }
     if let Some(rt) = worker() {
-        /* None = the fetch failed (timeout or no daemon): keep the rows we have.
-         * Clearing on a transient stall reads as "my history vanished", and the
-         * next tick puts the real list back anyway. */
+        /* A failed fetch keeps the rows we have: clearing on a transient stall
+         * reads as "my history vanished". */
         rt.spawn(async move {
-            let items = match super_v_core::ipc_client::IpcClient::connect(SOCKET).await {
-                Ok(mut client) => client.get_history(80).await.ok(),
-                Err(_) => None,
-            };
-            if let Some(items) = items {
-                post_history(items, true);
+            if let Ok(mut client) = super_v_core::ipc_client::IpcClient::connect(SOCKET).await {
+                if let Ok(items) = client.get_history_page(0, PAGE + 1).await {
+                    post_msg(HistMsg::Head { items });
+                }
             }
         });
     }
 }
 
 extern "C" fn on_refresh_history() {
-    if let Some(rt) = worker() {
-        rt.spawn(async move {
-            let items = match super_v_core::ipc_client::IpcClient::connect(SOCKET).await {
-                Ok(mut client) => client.get_history(80).await.ok(),
-                Err(_) => None,
-            };
-            if let Some(items) = items {
-                post_history(items, false);
-            }
-        });
-    }
+    let extent = HIST.with(|h| {
+        let h = h.borrow();
+        if h.query { SEARCH_CAP } else { h.loaded.max(PAGE) }
+    });
+    request_replace(extent, true, false);
 }
 
 extern "C" fn on_primary_activated() {
     let boot_cfg = load_settings();
     /* History fetch and the preferences below both happen off the GTK thread:
      * the overlay must paint its first frame immediately. */
-    if let Some(rt) = worker() {
-        rt.spawn(async move {
-            let items = match super_v_core::ipc_client::IpcClient::connect(SOCKET).await {
-                Ok(mut client) => client.get_history(80).await.unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
-            post_history(items, false);
-        });
-    }
+    request_replace(PAGE, false, true);
     if let Ok(k) = CString::new(boot_cfg.gif_api_key) {
         unsafe { super_v_ui_set_api_key_text(k.as_ptr()); }
     }
@@ -1411,6 +1561,9 @@ fn main() -> Result<()> {
         super_v_ui_set_image_hook(on_clipboard_image);
         super_v_ui_set_refresh_hook(on_refresh_history);
         super_v_ui_set_live_update_hook(on_live_update);
+        super_v_ui_set_load_more_hook(on_load_more);
+        super_v_ui_set_history_search_hook(on_history_search);
+        super_v_ui_set_history_reset_hook(on_history_reset);
         warm_glyph_index();
         tools::init();
     }
