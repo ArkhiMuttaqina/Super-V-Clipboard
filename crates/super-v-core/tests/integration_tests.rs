@@ -45,6 +45,7 @@ fn test_database_crud_and_sorting() {
     let items = db.list_ordered(10, SortOrder::PinnedFirst).unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].id, item1.id);
+    assert_eq!(items[0].byte_size, b"Alpha item".len());
 
     // Test list_ordered with Alphabetical
     let items_alpha = db.list_ordered(10, SortOrder::Alphabetical).unwrap();
